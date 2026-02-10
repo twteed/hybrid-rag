@@ -4,20 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hybrid-rag"
-version = "0.1.0"
-description = "Hybrid RAG system combining Text-to-SQL and Vector Search"
+version = "0.2.0"
+description = "Hybrid RAG system using LangChain/LangGraph with Text-to-SQL and Vector Search, local embeddings, and Ollama support"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "anthropic>=0.39.0",
+    "langchain-core>=0.3.0",
+    "langchain-community>=0.3.0",
+    "langchain-anthropic>=0.3.0",
+    "langgraph>=0.2.0",
+    "sqlalchemy>=2.0",
     "chromadb>=0.5.0",
     "streamlit>=1.38.0",
 ]
 
 [project.optional-dependencies]
+ollama = [
+    "langchain-ollama>=0.2.0",
+]
 dev = [
     "pytest>=8.0",
-    "pytest-asyncio>=0.23",
 ]
 
 [tool.setuptools.packages.find]

@@ -6,5 +6,6 @@ build/
 .eggs/
 *.db
 data/chroma/
+data/traces.jsonl
 .pytest_cache/
 .env

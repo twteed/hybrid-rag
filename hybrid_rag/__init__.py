@@ -1,1 +1,1 @@
-"""Hybrid RAG: Text-to-SQL + Vector Search over structured and unstructured data."""
+"""Hybrid RAG: LangChain/LangGraph system with Text-to-SQL + Vector Search."""

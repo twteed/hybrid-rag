@@ -1,94 +1,114 @@
-"""Tests for the pipeline with mocked LLM calls."""
-
-from unittest.mock import MagicMock, patch
+"""Tests for the LangGraph pipeline with mocked LLM calls."""
 
 import pytest
+from langchain_core.language_models import FakeListChatModel
 
-from hybrid_rag.database import Database
-from hybrid_rag.pipeline import HybridRAGPipeline
+from hybrid_rag.config import Settings
+from hybrid_rag.database import init_db
+from hybrid_rag.graph import build_graph
+from hybrid_rag.retrievers.sql_retriever import SQLRetriever, validate_sql
+from hybrid_rag.retrievers.vector_retriever import VectorRetriever
 from hybrid_rag.vector_store import VectorStore
 
 
 @pytest.fixture
-def db(tmp_path):
-    return Database(db_path=tmp_path / "test.db")
+def settings(tmp_path):
+    return Settings(db_url=f"sqlite:///{tmp_path}/test.db", enable_tracing=False)
 
 
 @pytest.fixture
-def vs():
-    return VectorStore()
+def session_factory(settings):
+    return init_db(settings)
 
 
-def _mock_client_response(text):
-    """Create a mock Anthropic client that returns `text`."""
-    mock_client = MagicMock()
-    mock_response = MagicMock()
-    mock_response.content = [MagicMock(text=text)]
-    mock_client.messages.create.return_value = mock_response
-    return mock_client
+@pytest.fixture
+def vs(settings):
+    return VectorStore(settings)
 
 
-def test_pipeline_sql_route(db, vs):
-    mock_client = MagicMock()
+# ---------------------------------------------------------------------------
+# SQL validation tests
+# ---------------------------------------------------------------------------
 
-    # Route call returns "sql", SQL generation returns a query, synthesis returns answer
-    route_resp = MagicMock()
-    route_resp.content = [MagicMock(text="sql")]
+def test_validate_sql_allows_select():
+    ok, err = validate_sql("SELECT * FROM employees")
+    assert ok
+    assert err == ""
 
-    sql_resp = MagicMock()
-    sql_resp.content = [MagicMock(text="SELECT COUNT(*) as cnt FROM employees")]
 
-    synth_resp = MagicMock()
-    synth_resp.content = [MagicMock(text="There are 12 employees.")]
+def test_validate_sql_allows_with():
+    ok, err = validate_sql("WITH cte AS (SELECT 1) SELECT * FROM cte")
+    assert ok
 
-    mock_client.messages.create.side_effect = [route_resp, sql_resp, synth_resp]
 
-    pipeline = HybridRAGPipeline(db=db, vector_store=vs, client=mock_client)
-    result = pipeline.query("How many employees are there?")
+def test_validate_sql_rejects_delete():
+    ok, err = validate_sql("DELETE FROM employees")
+    assert not ok
+
+
+def test_validate_sql_rejects_drop():
+    ok, err = validate_sql("DROP TABLE employees")
+    assert not ok
+
+
+def test_validate_sql_rejects_multi_statement():
+    ok, err = validate_sql("SELECT 1; DROP TABLE employees")
+    assert not ok
+
+
+# ---------------------------------------------------------------------------
+# Graph routing tests (FakeListChatModel)
+# ---------------------------------------------------------------------------
+
+def test_graph_sql_route(session_factory, vs):
+    fake_llm = FakeListChatModel(responses=[
+        "sql",
+        "SELECT COUNT(*) as cnt FROM employees",
+        "There are 12 employees in the company.",
+    ])
+
+    sql_retriever = SQLRetriever(llm=fake_llm, session_factory=session_factory)
+    vector_retriever = VectorRetriever(vector_store=vs, top_k=3)
+    graph = build_graph(fake_llm, sql_retriever, vector_retriever)
+
+    result = graph.invoke({"question": "How many employees are there?"})
 
     assert result["route"] == "sql"
-    assert result["sql_result"] is not None
-    assert result["vector_results"] is None
-    assert result["answer"] == "There are 12 employees."
+    assert len(result.get("sql_documents", [])) > 0
+    assert len(result.get("vector_documents", [])) == 0
+    assert result["answer"] == "There are 12 employees in the company."
 
 
-def test_pipeline_vector_route(db, vs):
-    mock_client = MagicMock()
+def test_graph_vector_route(session_factory, vs):
+    fake_llm = FakeListChatModel(responses=[
+        "vector",
+        "The remote work policy allows 3 days per week.",
+    ])
 
-    route_resp = MagicMock()
-    route_resp.content = [MagicMock(text="vector")]
+    sql_retriever = SQLRetriever(llm=fake_llm, session_factory=session_factory)
+    vector_retriever = VectorRetriever(vector_store=vs, top_k=3)
+    graph = build_graph(fake_llm, sql_retriever, vector_retriever)
 
-    synth_resp = MagicMock()
-    synth_resp.content = [MagicMock(text="The remote work policy allows 3 days per week.")]
-
-    mock_client.messages.create.side_effect = [route_resp, synth_resp]
-
-    pipeline = HybridRAGPipeline(db=db, vector_store=vs, client=mock_client)
-    result = pipeline.query("What is the remote work policy?")
+    result = graph.invoke({"question": "What is the remote work policy?"})
 
     assert result["route"] == "vector"
-    assert result["sql_result"] is None
-    assert result["vector_results"] is not None
-    assert len(result["vector_results"]) > 0
+    assert len(result.get("sql_documents", [])) == 0
+    assert len(result.get("vector_documents", [])) > 0
 
 
-def test_pipeline_both_route(db, vs):
-    mock_client = MagicMock()
+def test_graph_both_route(session_factory, vs):
+    fake_llm = FakeListChatModel(responses=[
+        "both",
+        "SELECT name, title FROM employees WHERE department_id = 1",
+        "Engineering team and practices info.",
+    ])
 
-    route_resp = MagicMock()
-    route_resp.content = [MagicMock(text="both")]
+    sql_retriever = SQLRetriever(llm=fake_llm, session_factory=session_factory)
+    vector_retriever = VectorRetriever(vector_store=vs, top_k=3)
+    graph = build_graph(fake_llm, sql_retriever, vector_retriever)
 
-    sql_resp = MagicMock()
-    sql_resp.content = [MagicMock(text="SELECT name, title FROM employees WHERE department = 'Engineering'")]
-
-    synth_resp = MagicMock()
-    synth_resp.content = [MagicMock(text="Engineering team and practices info.")]
-
-    mock_client.messages.create.side_effect = [route_resp, sql_resp, synth_resp]
-
-    pipeline = HybridRAGPipeline(db=db, vector_store=vs, client=mock_client)
-    result = pipeline.query("List engineers and describe engineering practices")
+    result = graph.invoke({"question": "List engineers and describe engineering practices"})
 
     assert result["route"] == "both"
-    assert result["sql_result"] is not None
-    assert result["vector_results"] is not None
+    assert len(result.get("sql_documents", [])) > 0
+    assert len(result.get("vector_documents", [])) > 0

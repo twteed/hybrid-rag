@@ -1,48 +1,72 @@
-"""Core pipeline — orchestrates routing, retrieval, and synthesis."""
+"""Core pipeline — assembles all components and exposes a simple query API."""
 
-import anthropic
+from __future__ import annotations
 
-from hybrid_rag.database import Database
-from hybrid_rag.router import route_query
-from hybrid_rag.synthesizer import synthesize
-from hybrid_rag.text_to_sql import run_sql_query
+from typing import Any
+
+from langchain_core.documents import Document
+from langchain_core.language_models import BaseChatModel
+from sqlalchemy.orm import sessionmaker
+
+from hybrid_rag.config import Settings, get_settings
+from hybrid_rag.database import init_db
+from hybrid_rag.graph import build_graph
+from hybrid_rag.llm import build_llm
+from hybrid_rag.retrievers.sql_retriever import SQLRetriever
+from hybrid_rag.retrievers.vector_retriever import VectorRetriever
+from hybrid_rag.tracing import RAGTracer
 from hybrid_rag.vector_store import VectorStore
 
 
 class HybridRAGPipeline:
-    """End-to-end hybrid RAG pipeline."""
+    """End-to-end hybrid RAG pipeline powered by LangGraph.
+
+    Wires together: LLM, SQLAlchemy DB, ChromaDB vector store,
+    custom retrievers, LangGraph routing agent, and tracing.
+    """
 
     def __init__(
         self,
-        db: Database | None = None,
+        settings: Settings | None = None,
+        llm: BaseChatModel | None = None,
+        session_factory: sessionmaker | None = None,
         vector_store: VectorStore | None = None,
-        client: anthropic.Anthropic | None = None,
     ):
-        self.db = db or Database()
-        self.vs = vector_store or VectorStore()
-        self.client = client or anthropic.Anthropic()
+        self.settings = settings or get_settings()
+        self.llm = llm or build_llm(self.settings)
+        self.session_factory = session_factory or init_db(self.settings)
+        self.vector_store = vector_store or VectorStore(self.settings)
 
-    def query(self, question: str) -> dict:
-        """Run the full pipeline: route → retrieve → synthesize.
+        self.tracer = RAGTracer(self.settings) if self.settings.enable_tracing else None
 
-        Returns a dict with keys: route, sql_result, vector_results, answer.
+        self.sql_retriever = SQLRetriever(
+            llm=self.llm,
+            session_factory=self.session_factory,
+        )
+        self.vector_retriever = VectorRetriever(
+            vector_store=self.vector_store,
+            top_k=self.settings.top_k,
+        )
+
+        self.graph = build_graph(self.llm, self.sql_retriever, self.vector_retriever)
+
+    def query(self, question: str) -> dict[str, Any]:
+        """Run the full pipeline and return structured results.
+
+        Returns dict with keys: route, sql_documents, vector_documents, answer.
         """
-        route = route_query(question, self.client)
+        config = {}
+        if self.tracer:
+            config["callbacks"] = [self.tracer]
 
-        sql_result = None
-        vector_results = None
-
-        if route in ("sql", "both"):
-            sql_result = run_sql_query(question, self.db, self.client)
-
-        if route in ("vector", "both"):
-            vector_results = self.vs.search(question, n_results=3)
-
-        answer = synthesize(question, sql_result, vector_results, self.client)
+        result = self.graph.invoke(
+            {"question": question},
+            config=config,
+        )
 
         return {
-            "route": route,
-            "sql_result": sql_result,
-            "vector_results": vector_results,
-            "answer": answer,
+            "route": result.get("route", "unknown"),
+            "sql_documents": result.get("sql_documents", []),
+            "vector_documents": result.get("vector_documents", []),
+            "answer": result.get("answer", ""),
         }
