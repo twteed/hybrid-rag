@@ -62,6 +62,9 @@ class Settings:
     top_k: int = field(
         default_factory=lambda: int(os.getenv("RAG_TOP_K", "3"))
     )
+    sql_max_rows: int = field(
+        default_factory=lambda: int(os.getenv("RAG_SQL_MAX_ROWS", "100"))
+    )
 
     # Tracing
     enable_tracing: bool = field(

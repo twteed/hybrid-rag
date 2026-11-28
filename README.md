@@ -41,7 +41,7 @@ User Question
 |-----------|--------|-----|
 | **Orchestration** | LangGraph StateGraph | Agentic routing with conditional edges — shows graph-based ML pipeline design |
 | **Database** | SQLAlchemy ORM | Proper relational modeling with foreign keys, relationships, and schema introspection |
-| **Text-to-SQL** | Custom retriever + validation | `BaseRetriever` subclass with regex-based SQL injection prevention |
+| **Text-to-SQL** | Custom retriever + layered guardrails | `BaseRetriever` subclass; literal-aware validator, then an SQLite authorizer that makes execution read-only at the engine level, plus a row cap |
 | **Embeddings** | Local sentence-transformers (ONNX) | Runs on CPU without PyTorch — wraps ChromaDB's ONNX runtime in a LangChain `Embeddings` interface |
 | **Vector Store** | ChromaDB + `RecursiveCharacterTextSplitter` | Intelligent chunking that respects paragraph/sentence boundaries with metadata preservation |
 | **Retrieval** | Custom `BaseRetriever` with re-ranking | Oversamples candidates then re-ranks by cosine similarity for better precision |
@@ -138,7 +138,19 @@ All settings are configurable via environment variables with the `RAG_` prefix:
 | `RAG_CHUNK_SIZE` | `512` | Document chunk size (chars) |
 | `RAG_CHUNK_OVERLAP` | `50` | Chunk overlap (chars) |
 | `RAG_TOP_K` | `3` | Number of results to retrieve |
+| `RAG_SQL_MAX_ROWS` | `100` | Max rows returned from a generated SQL query (extra rows are dropped and flagged as truncated) |
 | `RAG_ENABLE_TRACING` | `true` | Enable JSONL trace logging |
+
+## Text-to-SQL Guardrails
+
+LLM-generated SQL is treated as untrusted input and goes through two independent layers:
+
+1. **`validate_sql`** (text check, all dialects) rejects anything that is not a single `SELECT`/`WITH` query: write and admin keywords, comments, stacked statements, unterminated quotes, and file/extension functions. Quoted strings are masked first, so data values like `LIKE '%update%'` or `'O''Brien'` don't cause false rejections and can't hide a second statement.
+2. **`SQLRetriever.execute_readonly`** (SQLite) installs a `sqlite3` authorizer for the duration of the query. SQLite consults it while compiling the statement, so only `SELECT`, column reads of the app's own tables, function calls, and recursive CTEs are allowed. Writes, DDL, `ATTACH`, `PRAGMA`, and reads of `sqlite_master` fail even if a query gets past layer 1. The authorizer is removed before the pooled connection is returned.
+
+Results are capped at `RAG_SQL_MAX_ROWS`; when the cap is hit, the document is marked `truncated` so the synthesizer and UI can say the answer is partial.
+
+For non-SQLite backends, layer 2 is a session that is always rolled back. A database role with only `SELECT` grants is the right production control there.
 
 ## Example Questions
 
@@ -154,7 +166,7 @@ All settings are configurable via environment variables with the `RAG_` prefix:
 ## Running Tests
 
 ```bash
-pytest              # 34 tests
+pytest              # 75 tests
 pytest -v           # verbose output
 pytest tests/test_evaluation.py  # just evaluation tests
 ```

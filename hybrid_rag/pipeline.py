@@ -42,6 +42,7 @@ class HybridRAGPipeline:
         self.sql_retriever = SQLRetriever(
             llm=self.llm,
             session_factory=self.session_factory,
+            max_rows=self.settings.sql_max_rows,
         )
         self.vector_retriever = VectorRetriever(
             vector_store=self.vector_store,

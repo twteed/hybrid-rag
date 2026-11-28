@@ -1,4 +1,4 @@
-"""Custom SQL retriever — text-to-SQL with query validation.
+"""Custom SQL retriever — text-to-SQL with validation and read-only execution.
 
 Subclasses LangChain's BaseRetriever to integrate SQL query generation
 and execution into the standard retriever interface.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from typing import Any
 
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
@@ -15,8 +16,9 @@ from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.retrievers import BaseRetriever
+from pydantic import PrivateAttr
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
-from sqlalchemy.orm import sessionmaker
 
 from hybrid_rag.database import get_schema_description
 
@@ -114,6 +116,42 @@ def validate_sql(sql: str) -> tuple[bool, str]:
     return True, ""
 
 
+# Authorizer actions a read-only query needs: the SELECT itself, column
+# reads, function calls, and recursive CTEs. Everything else is denied.
+_SQLITE_READ_ACTIONS = frozenset(
+    {
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+        getattr(sqlite3, "SQLITE_RECURSIVE", 33),
+    }
+)
+_SQLITE_BLOCKED_FUNCTIONS = frozenset({"load_extension", "readfile", "writefile", "fts3_tokenizer"})
+
+
+def make_sqlite_authorizer(allowed_tables: frozenset[str]):
+    """Build a sqlite3 authorizer that only permits reads of ``allowed_tables``.
+
+    SQLite calls this while compiling each statement, so enforcement does
+    not depend on how the SQL text is written: writes, DDL, ATTACH, PRAGMA,
+    and reads of ``sqlite_master`` or attached databases are refused
+    (``sqlite3.DatabaseError``) before anything executes.
+    """
+
+    def authorizer(action, arg1, arg2, db_name, _trigger_or_view):
+        if action not in _SQLITE_READ_ACTIONS:
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_READ and (
+            db_name not in (None, "main") or arg1 not in allowed_tables
+        ):
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() in _SQLITE_BLOCKED_FUNCTIONS:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    return authorizer
+
+
 class SQLRetriever(BaseRetriever):
     """Custom retriever that converts NL questions to SQL, validates, and executes.
 
@@ -125,16 +163,21 @@ class SQLRetriever(BaseRetriever):
     llm: BaseChatModel
     session_factory: Any  # sessionmaker — Any to avoid pydantic issues
     schema_description: str = ""
+    max_rows: int = 100
+
+    _engine: Any = PrivateAttr(default=None)
+    _allowed_tables: frozenset[str] = PrivateAttr(default=frozenset())
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        session = self.session_factory()
+        try:
+            self._engine = session.get_bind()
+        finally:
+            session.close()
+        self._allowed_tables = frozenset(sa_inspect(self._engine).get_table_names())
         if not self.schema_description:
-            session = self.session_factory()
-            try:
-                engine = session.get_bind()
-                self.schema_description = get_schema_description(engine)
-            finally:
-                session.close()
+            self.schema_description = get_schema_description(self._engine)
 
     def _get_relevant_documents(
         self,
@@ -155,15 +198,9 @@ class SQLRetriever(BaseRetriever):
                 )
             ]
 
-        # Step 3: Execute and return results
+        # Step 3: Execute read-only and return results
         try:
-            session = self.session_factory()
-            try:
-                result = session.execute(text(sql))
-                columns = list(result.keys())
-                rows = [dict(zip(columns, row)) for row in result.fetchall()]
-            finally:
-                session.close()
+            columns, rows, truncated = self.execute_readonly(sql)
 
             if not rows:
                 return [
@@ -174,14 +211,17 @@ class SQLRetriever(BaseRetriever):
                 ]
 
             rows_json = json.dumps(rows, indent=2, default=str)
+            header = f"SQL Results ({len(rows)} rows"
+            header += f", truncated at {self.max_rows})" if truncated else ")"
             return [
                 Document(
-                    page_content=f"SQL Results ({len(rows)} rows):\n{rows_json}",
+                    page_content=f"{header}:\n{rows_json}",
                     metadata={
                         "source": "sql",
                         "sql": sql,
                         "row_count": len(rows),
                         "columns": columns,
+                        "truncated": truncated,
                     },
                 )
             ]
@@ -193,6 +233,49 @@ class SQLRetriever(BaseRetriever):
                     metadata={"source": "sql", "sql": sql, "error": str(e)},
                 )
             ]
+
+    def execute_readonly(self, sql: str) -> tuple[list[str], list[dict[str, Any]], bool]:
+        """Execute a query with read-only enforcement and a row cap.
+
+        On SQLite the statement runs under an engine-level authorizer
+        (see ``make_sqlite_authorizer``), so a write, ATTACH or read of a
+        table outside the app schema fails even if it slips past
+        ``validate_sql``. Other dialects run inside a session that is always
+        rolled back.
+
+        Returns (columns, rows, truncated); at most ``max_rows`` rows are
+        fetched, so a broad query cannot flood the synthesis prompt.
+        """
+        limit = self.max_rows + 1
+        if self._engine.dialect.name == "sqlite":
+            raw = self._engine.raw_connection()
+            try:
+                conn = raw.driver_connection
+                conn.set_authorizer(make_sqlite_authorizer(self._allowed_tables))
+                try:
+                    cursor = conn.execute(sql)
+                    try:
+                        columns = [col[0] for col in cursor.description or []]
+                        fetched = cursor.fetchmany(limit)
+                    finally:
+                        cursor.close()
+                finally:
+                    conn.set_authorizer(None)
+            finally:
+                raw.close()
+        else:
+            session = self.session_factory()
+            try:
+                result = session.execute(text(sql))
+                columns = list(result.keys())
+                fetched = result.fetchmany(limit)
+            finally:
+                session.rollback()
+                session.close()
+
+        truncated = len(fetched) > self.max_rows
+        rows = [dict(zip(columns, row)) for row in fetched[: self.max_rows]]
+        return columns, rows, truncated
 
     def _generate_sql(self, question: str) -> str:
         """Use the LLM to convert a natural language question to SQL."""
