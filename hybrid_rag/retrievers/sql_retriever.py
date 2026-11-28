@@ -32,30 +32,84 @@ Rules:
 - Limit results to 20 rows unless the question implies otherwise.
 - NEVER use DELETE, UPDATE, INSERT, DROP, ALTER, or any DDL/DML."""
 
-# Patterns that indicate dangerous SQL
-_DANGEROUS_PATTERNS = [
-    re.compile(r"\b(DELETE|DROP|ALTER|TRUNCATE|UPDATE|INSERT|CREATE|REPLACE)\b", re.I),
-    re.compile(r";\s*\w", re.I),  # multiple statements
-    re.compile(r"--"),  # SQL comments (potential injection)
-]
+# Statement keywords that must never appear outside a string literal.
+# REPLACE is only rejected when it is not a function call, so SELECT REPLACE(x, ...)
+# stays legal while "REPLACE INTO ..." does not.
+_WRITE_KEYWORDS = re.compile(
+    r"\b(DELETE|DROP|ALTER|TRUNCATE|UPDATE|INSERT|CREATE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX)\b"
+    r"|\bREPLACE\b(?!\s*\()",
+    re.I,
+)
+_BLOCKED_FUNCTIONS = re.compile(r"\b(load_extension|readfile|writefile|fts3_tokenizer)\s*\(", re.I)
+
+
+def _mask_literals(sql: str) -> str | None:
+    """Blank out the contents of quoted strings and identifiers.
+
+    Keyword and comment checks must only look at SQL syntax, not at data:
+    ``WHERE name LIKE '%update%'`` or ``title = 'A -- B'`` are harmless.
+    Handles doubled-quote escapes (``'O''Brien'``). Returns None when a
+    quote is left unterminated, since that cannot be parsed reliably.
+    """
+    out: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in ("'", '"', "`"):
+            j = i + 1
+            while True:
+                j = sql.find(ch, j)
+                if j == -1:
+                    return None
+                if j + 1 < n and sql[j + 1] == ch:  # escaped quote
+                    j += 2
+                    continue
+                break
+            out.append(ch + ch)
+            i = j + 1
+        elif ch == "[":  # SQLite/SQL Server bracketed identifier
+            j = sql.find("]", i + 1)
+            if j == -1:
+                return None
+            out.append("[]")
+            i = j + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def validate_sql(sql: str) -> tuple[bool, str]:
-    """Validate that generated SQL is safe to execute.
+    """Validate that generated SQL is a single read-only query.
 
     Returns (is_valid, error_message). Only SELECT/WITH queries pass.
+    Checks run against the query with string literals masked, so data
+    values cannot trigger (or hide) a match.
     """
     stripped = sql.strip().rstrip(";").strip()
     if not stripped:
         return False, "Empty query"
 
-    first_word = stripped.split()[0].upper()
+    masked = _mask_literals(stripped)
+    if masked is None:
+        return False, "Unterminated quoted string"
+
+    first_word = masked.split()[0].upper()
     if first_word not in ("SELECT", "WITH"):
         return False, f"Only SELECT/WITH queries allowed, got: {first_word}"
 
-    for pattern in _DANGEROUS_PATTERNS:
-        if pattern.search(stripped):
-            return False, f"Dangerous pattern detected: {pattern.pattern}"
+    if "--" in masked or "/*" in masked:
+        return False, "SQL comments are not allowed"
+    if ";" in masked:
+        return False, "Multiple statements are not allowed"
+
+    match = _WRITE_KEYWORDS.search(masked)
+    if match:
+        return False, f"Write or admin keyword not allowed: {match.group(0).upper()}"
+
+    match = _BLOCKED_FUNCTIONS.search(masked)
+    if match:
+        return False, f"Function not allowed: {match.group(1).lower()}"
 
     return True, ""
 
